@@ -2,6 +2,7 @@ import {
   encodeMessage, decodeMessage, encodeJson, decodeJson, SystemOp,
 } from '@shared/protocol.js';
 import { SessionOp } from './sessionOps.js';
+import { P2PTransport } from './P2PTransport.js';
 
 const nowMs = () => performance.now();
 
@@ -28,6 +29,7 @@ export class GameSocket {
     this.retry = 0;
     this.listeners = new Map();
     this.pingTimer = null;
+    this.p2p = new P2PTransport(this);
     this.stats = {
       bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0,
       srtt: null, rttvar: null, lastRtt: null,
@@ -75,12 +77,21 @@ export class GameSocket {
   }
 
   send(opcode, payload = new Uint8Array(0), flags = 0) {
-    if (!this.isOpen) return false;
     const msg = encodeMessage({
       opcode, flags, payload,
       seq: this.seq++ >>> 0,
       timestamp: Math.round(nowMs()) >>> 0,
     });
+    if (opcode >= 0x10 && opcode <= 0x1f && this.p2p.enabled) {
+      const sent = this.p2p.send(msg);
+      if (sent) {
+        this.stats.bytesOut += msg.byteLength;
+        this.stats.msgsOut++;
+        this.emit('transport', 'webrtc');
+        return true;
+      }
+    }
+    if (!this.isOpen) return false;
     this.ws.send(msg);
     this.stats.bytesOut += msg.byteLength;
     this.stats.msgsOut++;
@@ -100,6 +111,8 @@ export class GameSocket {
     return this.sendJson(SessionOp.SYNC_REQUEST, { roomId, playerId, lastAckSeq });
   }
   requestTelemetry() { return this.send(SystemOp.TELEMETRY_REQUEST); }
+  enableP2P(roomId) { this.p2p.enable(roomId); }
+  disableP2P() { this.p2p.disable(); }
 
   #onData(data) {
     const bytes = new Uint8Array(data);
