@@ -1,4 +1,5 @@
 ﻿using System.Collections.Generic;
+using System.Linq;
 using GarticClone.Server.Protocol;
 using GarticClone.Server.Protocol.Opcodes;
 
@@ -37,9 +38,10 @@ public sealed class SessionModule : IModule
             ctx.Session.Id,
             name,
             req?.MaxPlayers ?? 8,
-            req?.RoundDurationSec ?? 60);
+            req?.RoundDurationSec ?? 60,
+            req?.TextDurationSec ?? 30);
 
-        SendRoomState(ctx, room, player.PlayerId);
+        SendRoomState(ctx.Session, room, player.PlayerId);
     }
 
     private void OnRoomJoin(HandlerContext ctx)
@@ -59,43 +61,49 @@ public sealed class SessionModule : IModule
             return;
         }
 
-        SendRoomState(ctx, room, player.PlayerId);
-        BroadcastPlayerStatus(ctx, room, player, "JOINED", exceptSessionId: ctx.Session.Id);
+        BroadcastRoomState(ctx.Services.Sessions, room);
+        BroadcastPlayerStatus(ctx.Services.Sessions, room, player, "JOINED", exceptSessionId: ctx.Session.Id);
     }
 
     private void OnRoomLeave(HandlerContext ctx)
     {
-        var (room, player, roomClosed) = Rooms.LeaveRoom(ctx.Session.Id);
+        var (room, player, roomClosed) = Rooms.LeaveRoom(ctx.Session.Id, out var transition);
         if (room is null || player is null || roomClosed) return;
 
-        BroadcastPlayerStatus(ctx, room, player, "LEFT");
+        BroadcastPlayerStatus(ctx.Services.Sessions, room, player, "LEFT");
+        BroadcastRoomState(ctx.Services.Sessions, room);
+        if (transition is not null)
+            BroadcastTransition(ctx.Services.Sessions, transition);
     }
 
     private void OnGameStart(HandlerContext ctx)
     {
-        var (room, newPhase, error) = Rooms.StartGame(ctx.Session.Id);
-        if (error is not null || room is null || newPhase is null)
+        var (room, _, error) = Rooms.StartGame(ctx.Session.Id, out var transition);
+        if (error is not null || room is null || transition is null)
         {
             SendError(ctx, "START_FAILED", error ?? "Cannot start game.");
             return;
         }
 
-        BroadcastPhaseChanged(ctx, room, newPhase.Value);
+        BroadcastRoomState(ctx.Services.Sessions, room);
+        BroadcastTransition(ctx.Services.Sessions, transition);
     }
 
     private void OnPhaseSubmit(HandlerContext ctx)
     {
-        var req = JsonPayload.Decode<PhaseSubmitRequest>(ctx.Message.Payload.Span);
-        var (room, advanced, currentPhase, error) = Rooms.SubmitPhase(ctx.Session.Id, req?.Content ?? string.Empty);
+        var req = ctx.Message.Payload.Length > 0
+            ? JsonPayload.Decode<PhaseSubmitRequest>(ctx.Message.Payload.Span)
+            : new PhaseSubmitRequest(string.Empty);
 
+        var (room, _, _, error) = Rooms.SubmitPhase(ctx.Session.Id, req?.Content ?? string.Empty, out var transition);
         if (error is not null || room is null)
         {
             SendError(ctx, "SUBMIT_FAILED", error ?? "Submission failed.");
             return;
         }
 
-        if (advanced)
-            BroadcastPhaseChanged(ctx, room, currentPhase);
+        if (transition is not null)
+            BroadcastTransition(ctx.Services.Sessions, transition);
     }
 
     private void OnSyncRequest(HandlerContext ctx)
@@ -107,7 +115,7 @@ public sealed class SessionModule : IModule
             return;
         }
 
-        var (room, player, catchUp, error) = Rooms.ReconnectAndSync(
+        var (room, player, catchUp, assignment, gameResult, error) = Rooms.ReconnectAndSync(
             ctx.Session.Id, req.RoomId, req.PlayerId, req.LastAckSeq);
 
         if (error is not null || room is null || player is null || catchUp is null)
@@ -132,18 +140,83 @@ public sealed class SessionModule : IModule
         }
 
         ctx.Reply(SessionOp.SyncSnapshot, JsonPayload.Encode(snapshot));
-        BroadcastPlayerStatus(ctx, room, player, "RECONNECTED", exceptSessionId: ctx.Session.Id);
+
+        if (assignment is not null)
+            ctx.Reply(SessionOp.RoundAssignment, JsonPayload.Encode(assignment));
+
+        if (gameResult is not null)
+            ctx.Reply(SessionOp.GameResult, JsonPayload.Encode(gameResult));
+
+        BroadcastPlayerStatus(ctx.Services.Sessions, room, player, "RECONNECTED", exceptSessionId: ctx.Session.Id);
+        BroadcastRoomState(ctx.Services.Sessions, room, exceptSessionId: ctx.Session.Id);
     }
 
-    private static string ResolvePlayerName(HandlerContext ctx, string? requestedName)
+    public void OnClientDisconnected(string sessionId, SessionRegistry sessions)
     {
-        if (!string.IsNullOrWhiteSpace(requestedName)) return requestedName;
-        if (ctx.Session.Data.TryGetValue("system.clientName", out var cached) && cached is string s)
-            return s;
-        return $"Player-{ctx.Session.Id}";
+        var (room, player) = Rooms.HandleDisconnect(sessionId, out var transition);
+        if (room is null || player is null) return;
+
+        BroadcastPlayerStatus(sessions, room, player, "DISCONNECTED");
+        BroadcastRoomState(sessions, room);
+        if (transition is not null)
+            BroadcastTransition(sessions, transition);
     }
 
-    private static void SendRoomState(HandlerContext ctx, Room room, string playerId)
+    public void EvictExpired(SessionRegistry sessions)
+    {
+        var evicted = Rooms.EvictExpiredPlayers(out var transitions);
+        var updatedRooms = new HashSet<Room>();
+
+        foreach (var (room, player) in evicted)
+        {
+            BroadcastPlayerStatus(sessions, room, player, "EVICTED");
+            updatedRooms.Add(room);
+        }
+
+        foreach (var room in updatedRooms)
+            BroadcastRoomState(sessions, room);
+
+        foreach (var transition in transitions)
+            BroadcastTransition(sessions, transition);
+    }
+
+    /// <summary>
+    /// ServerApp içindeki 1 saniyelik timer tarafından çağrılır.
+    /// </summary>
+    public void TickDeadlines(SessionRegistry sessions)
+    {
+        var transitions = Rooms.AdvanceExpiredRooms();
+        foreach (var transition in transitions)
+            BroadcastTransition(sessions, transition);
+    }
+
+    private static void BroadcastTransition(SessionRegistry sessions, PhaseTransitionResult transition)
+    {
+        var room = transition.Room;
+
+        // Kural: Reveal aşamasında GameResult, PhaseChanged'den ÖNCE gönderilir
+        if (transition.GameResult is not null)
+        {
+            sessions.Broadcast(
+                SessionOp.GameResult,
+                JsonPayload.Encode(transition.GameResult),
+                filter: s => room.HasActiveSession(s.Id));
+        }
+
+        sessions.Broadcast(
+            SessionOp.PhaseChanged,
+            JsonPayload.Encode(transition.PhaseChanged),
+            filter: s => room.HasActiveSession(s.Id));
+
+        foreach (var item in transition.Assignments)
+        {
+            sessions.Get(item.SessionId)?.Send(
+                SessionOp.RoundAssignment,
+                JsonPayload.Encode(item.Payload));
+        }
+    }
+
+    private static void SendRoomState(ClientSession session, Room room, string playerId)
     {
         RoomStatePayload payload;
         lock (room.SyncRoot)
@@ -155,64 +228,28 @@ public sealed class SessionModule : IModule
                 room.RoundIndex,
                 room.RoundDurationSec,
                 room.DeltaJournal.CurrentSeq,
-                room.ToPlayerDtosUnsafe());
+                room.ToPlayerDtosUnsafe(),
+                room.Seats.ToList());
         }
-        ctx.Reply(SessionOp.RoomState, JsonPayload.Encode(payload));
+        session.Send(SessionOp.RoomState, JsonPayload.Encode(payload));
     }
 
-    private static void BroadcastPhaseChanged(HandlerContext ctx, Room room, GamePhase phase)
+    private static void BroadcastRoomState(SessionRegistry sessions, Room room, string? exceptSessionId = null)
     {
-        byte[] encoded;
+        List<(string SessionId, string PlayerId)> recipients;
         lock (room.SyncRoot)
         {
-            encoded = JsonPayload.Encode(new PhaseChangedPayload(
-                room.RoomId, phase.ToString(), room.RoundIndex, room.RoundDurationSec));
+            recipients = room.Players.Values
+                .Where(p => p.IsConnected && p.SessionId != exceptSessionId)
+                .Select(p => (p.SessionId, p.PlayerId))
+                .ToList();
         }
 
-        ctx.Services.Sessions.Broadcast(
-            SessionOp.PhaseChanged,
-            encoded,
-            filter: s => room.HasActiveSession(s.Id));
-    }
-
-    private static void BroadcastPlayerStatus(
-        HandlerContext ctx, Room room, PlayerState player, string status, string? exceptSessionId = null)
-    {
-        var encoded = JsonPayload.Encode(new PlayerStatusPayload(
-            room.RoomId, player.PlayerId, player.Name, status));
-
-        ctx.Services.Sessions.Broadcast(
-            SessionOp.PlayerStatus,
-            encoded,
-            filter: s => room.HasActiveSession(s.Id),
-            exceptId: exceptSessionId);
-    }
-
-    private static void SendError(HandlerContext ctx, string code, string detail) =>
-        ctx.Reply(SystemOp.Error, JsonPayload.Encode(new ErrorPayload(code, detail, ctx.Message.Seq)));
-
-    /// <summary>
-    /// WebSocket bağlantısı aniden koptuğunda ServerApp tarafından çağrılır.
-    /// Oyuncuyu silmez, "DISCONNECTED" işaretleyip odadakilere bildirir.
-    /// </summary>
-    public void OnClientDisconnected(string sessionId, SessionRegistry sessions)
-    {
-        var (room, player) = Rooms.HandleDisconnect(sessionId);
-        if (room is null || player is null) return;
-
-        BroadcastPlayerStatus(sessions, room, player, "DISCONNECTED");
-    }
-
-    /// <summary>
-    /// Periyodik olarak çağrılır; Grace Period (30 sn) süresini aşan kopuk oyuncuları
-    /// odadan atar ve kalan oyunculara "EVICTED" bildirimi yollar.
-    /// </summary>
-    public void EvictExpired(SessionRegistry sessions)
-    {
-        var evicted = Rooms.EvictExpiredPlayers();
-        foreach (var (room, player) in evicted)
+        foreach (var (sessionId, playerId) in recipients)
         {
-            BroadcastPlayerStatus(sessions, room, player, "EVICTED");
+            var session = sessions.Get(sessionId);
+            if (session is not null)
+                SendRoomState(session, room, playerId);
         }
     }
 
@@ -227,5 +264,16 @@ public sealed class SessionModule : IModule
             encoded,
             filter: s => room.HasActiveSession(s.Id),
             exceptId: exceptSessionId);
+    }
+
+    private static void SendError(HandlerContext ctx, string code, string detail) =>
+        ctx.Reply(SystemOp.Error, JsonPayload.Encode(new ErrorPayload(code, detail, ctx.Message.Seq)));
+
+    private static string ResolvePlayerName(HandlerContext ctx, string? requestedName)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedName)) return requestedName;
+        if (ctx.Session.Data.TryGetValue("system.clientName", out var cached) && cached is string s)
+            return s;
+        return $"Player-{ctx.Session.Id}";
     }
 }
