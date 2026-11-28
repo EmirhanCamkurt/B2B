@@ -12,27 +12,28 @@ public sealed record CatchUpResult(
     uint LatestSeq,
     IReadOnlyList<DeltaItemDto> MissedDeltas);
 
-/// <summary>
-/// Sabit kapasiteli dairesel tampon (Ring Buffer).
-/// Son K adet çizim delta paketini RAM'de O(1) karmaşıklıkla tutar.
-/// </summary>
 public sealed class DeltaRingBuffer
 {
     private readonly object _lock = new();
     private readonly DeltaEntry?[] _buffer;
     private readonly int _capacity;
+    private readonly int _maxBytes;
 
-    private int _head;        // Bir sonraki yazma indeksi
-    private int _count;       // Tampondaki aktif eleman sayısı
-    private uint _currentSeq; // Artan sıra numarası
+    private int _head;
+    private int _count;
+    private int _totalBytes;
+    private uint _currentSeq;
+    private bool _hasStrokeStartSinceClear;
 
     private string? _keyframeSnapshotBase64;
     private uint _snapshotSeq;
 
-    public DeltaRingBuffer(int capacity = 500)
+    public DeltaRingBuffer(int capacity = 500, int maxBytes = int.MaxValue)
     {
         if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
+        if (maxBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         _capacity = capacity;
+        _maxBytes = maxBytes;
         _buffer = new DeltaEntry?[capacity];
     }
 
@@ -41,25 +42,66 @@ public sealed class DeltaRingBuffer
         get { lock (_lock) return _currentSeq; }
     }
 
+    public int TotalBytes
+    {
+        get { lock (_lock) return _totalBytes; }
+    }
+
     /// <summary>
-    /// Yeni bir çizim delta paketini O(1) sürede ring buffer'a ekler.
-    /// Kapasite dolunca en eski paketin üzerine yazar.
+    /// Son CanvasClear işleminden sonra en az 1 StrokeStart geldiyse true döner.
     /// </summary>
+    public bool HasStrokeStartSinceClear
+    {
+        get { lock (_lock) return _hasStrokeStartSinceClear; }
+    }
+
     public uint Append(byte[] payload)
+    {
+        TryAppend(payload, isStrokeStart: false, isClear: false, out uint seq);
+        return seq;
+    }
+
+    /// <summary>
+    /// Byte limitini (1 MiB) kontrol ederek paketi ekler.
+    /// isClear == true ise önce tamponu temizler, sonra temizleme paketini ekler.
+    /// </summary>
+    public bool TryAppend(byte[] payload, bool isStrokeStart, bool isClear, out uint seq)
     {
         lock (_lock)
         {
+            if (isClear)
+            {
+                Array.Clear(_buffer, 0, _buffer.Length);
+                _head = 0;
+                _count = 0;
+                _totalBytes = 0;
+                _hasStrokeStartSinceClear = false;
+            }
+
+            int evictedBytes = (_count == _capacity && _buffer[_head] is not null)
+                ? _buffer[_head]!.Payload.Length
+                : 0;
+
+            if (_totalBytes - evictedBytes + payload.Length > _maxBytes)
+            {
+                seq = _currentSeq;
+                return false;
+            }
+
             _currentSeq++;
             _buffer[_head] = new DeltaEntry(_currentSeq, payload);
             _head = (_head + 1) % _capacity;
             if (_count < _capacity) _count++;
-            return _currentSeq;
+            _totalBytes = _totalBytes - evictedBytes + payload.Length;
+
+            if (isStrokeStart)
+                _hasStrokeStartSinceClear = true;
+
+            seq = _currentSeq;
+            return true;
         }
     }
 
-    /// <summary>
-    /// Tuvalin periyodik tam görüntüsünü (Keyframe Snapshot) kaydeder.
-    /// </summary>
     public void SaveKeyframe(string snapshotBase64)
     {
         lock (_lock)
@@ -69,17 +111,27 @@ public sealed class DeltaRingBuffer
         }
     }
 
-    /// <summary>
-    /// Kopup geri gelen veya geç katılan oyuncuya sadece eksik paketleri hazırlar.
-    /// </summary>
+    public IReadOnlyList<DeltaEntry> GetEntriesAfter(uint afterSeq)
+    {
+        lock (_lock)
+        {
+            var result = new List<DeltaEntry>();
+            int start = (_head - _count + _capacity) % _capacity;
+            for (int i = 0; i < _count; i++)
+            {
+                var entry = _buffer[(start + i) % _capacity];
+                if (entry is not null && entry.Seq > afterSeq)
+                    result.Add(entry);
+            }
+            return result;
+        }
+    }
+
     public CatchUpResult GetCatchUp(uint lastAckSeq)
     {
         lock (_lock)
         {
             uint oldestSeq = GetOldestSeqUnsafe();
-
-            // İstemci hiç veri almadıysa (0) veya tamponun kapsayamayacağı kadar geride kaldıysa:
-            // Önce Keyframe Snapshot ver, üstüne snapshot sonrası deltaları ekle.
             bool needsFullSnapshot = lastAckSeq == 0 || (_count > 0 && lastAckSeq < oldestSeq - 1);
 
             uint replayFromSeq = needsFullSnapshot ? _snapshotSeq : lastAckSeq;
@@ -111,6 +163,8 @@ public sealed class DeltaRingBuffer
             Array.Clear(_buffer, 0, _buffer.Length);
             _head = 0;
             _count = 0;
+            _totalBytes = 0;
+            _hasStrokeStartSinceClear = false;
             _keyframeSnapshotBase64 = null;
             _snapshotSeq = _currentSeq;
         }

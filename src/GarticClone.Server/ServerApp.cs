@@ -14,6 +14,7 @@ public sealed class ServerApp
     private readonly Logger _log = Log.For("server");
     private readonly SessionModule? _sessionModule;
     private Timer? _evictionTimer;
+    private int _tickCount;
 
     public WebSocketServer WebSockets { get; }
     public ServerServices Services { get; }
@@ -59,13 +60,15 @@ public sealed class ServerApp
         {
             try
             {
-                app._sessionModule?.EvictExpired(app.Services.Sessions);
+                app._sessionModule?.TickDeadlines(app.Services.Sessions);
+                if (Interlocked.Increment(ref app._tickCount) % 5 == 0)
+                    app._sessionModule?.EvictExpired(app.Services.Sessions);
             }
             catch (Exception ex)
             {
-                app._log.Error("eviction timer failed", ex);
+                app._log.Error("room tick timer failed", ex);
             }
-        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
 
         app._log.Info($"listening on ws://{config.Host}:{app.Port}{config.WsPath}");
         return app;

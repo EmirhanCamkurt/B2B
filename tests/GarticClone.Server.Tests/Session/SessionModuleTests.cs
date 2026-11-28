@@ -1,4 +1,7 @@
-﻿using GarticClone.Server.Modules.Session;
+﻿using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using GarticClone.Server.Modules.Session;
 using GarticClone.Server.Protocol;
 using GarticClone.Server.Protocol.Opcodes;
 using GarticClone.Server.Telemetry;
@@ -29,7 +32,6 @@ public class SessionModuleTests
         Assert.Equal(room.RoomId, Assert.NotNull(joinedRoom).RoomId);
         Assert.True(player2 is not null);
 
-        // Oda 2 kişilik olduğu için 3. kişi reddedilmeli
         var (_, _, err3) = manager.JoinRoom("c3", room.RoomId, "Mustafa");
         Assert.Equal("Room is full.", err3);
     }
@@ -41,21 +43,17 @@ public class SessionModuleTests
         var (room, _) = manager.CreateRoom("c1", "Esra", maxPlayers: 4, roundDurationSec: 60);
         manager.JoinRoom("c2", room.RoomId, "Halil");
 
-        // Host olmayan başlatamaz
         var (_, _, nonHostErr) = manager.StartGame("c2");
         Assert.Equal("Only the host can start the game.", nonHostErr);
 
-        // Host başlatınca Lobby -> Prompting
         var (_, phase1, startErr) = manager.StartGame("c1");
         Assert.True(startErr is null);
         Assert.Equal(GamePhase.Prompting, phase1);
 
-        // Sadece 1 kişi gönderince tur ilerlemez
         var (_, adv1, cur1, _) = manager.SubmitPhase("c1", "Ucan kedi");
         Assert.True(!adv1);
         Assert.Equal(GamePhase.Prompting, cur1);
 
-        // 2. kişi de gönderince Prompting -> Drawing
         var (_, adv2, cur2, _) = manager.SubmitPhase("c2", "Uzayda cay");
         Assert.True(adv2);
         Assert.Equal(GamePhase.Drawing, cur2);
@@ -74,18 +72,15 @@ public class SessionModuleTests
         Assert.Equal(1u, s1);
         Assert.Equal(3u, s3);
 
-        // Kısa kopma: İstemci 1'i almış, sadece 2 ve 3 gitmeli (Full snapshot gerekmez)
         var partial = buffer.GetCatchUp(lastAckSeq: 1);
         Assert.True(!partial.FullSnapshotIncluded);
         Assert.Equal(2, partial.MissedDeltas.Count);
         Assert.Equal(2u, partial.MissedDeltas[0].Seq);
         Assert.Equal(3u, partial.MissedDeltas[1].Seq);
 
-        // Tampon taşması: 2 paket daha eklenince eski 1 ve 2 ezilir (tamponda 3, 4, 5 kalır)
         buffer.Append([7, 8]);
         buffer.Append([9, 10]);
 
-        // İstemci 1'de kaldıysa artık 2 kayıp; sistem otomatik Keyframe Snapshot vermeli
         var full = buffer.GetCatchUp(lastAckSeq: 1);
         Assert.True(full.FullSnapshotIncluded);
         Assert.Equal("BASE64_KEYFRAME_V1", full.KeyframeSnapshotBase64);
@@ -99,13 +94,11 @@ public class SessionModuleTests
         var (room, host) = manager.CreateRoom("c1", "Esra", maxPlayers: 4, roundDurationSec: 60);
         var (_, player2, _) = manager.JoinRoom("c2", room.RoomId, "Berke");
 
-        // Host koptuğunda yetki player2'ye geçmeli
         var (_, disconnected) = manager.HandleDisconnect("c1");
         Assert.True(disconnected is not null);
         Assert.True(!disconnected!.IsConnected);
         Assert.Equal(player2!.PlayerId, room.HostPlayerId);
 
-        // Grace period dolduğu için eviction listesinde host çıkmalı
         var evicted = manager.EvictExpiredPlayers();
         Assert.Equal(1, evicted.Count);
         Assert.Equal(host.PlayerId, evicted[0].EvictedPlayer.PlayerId);
@@ -125,7 +118,6 @@ public class SessionModuleTests
         var session1 = new ClientSession(pair1.Server);
         services.Sessions.Add(session1);
 
-        // 1. Oda oluştur
         dispatcher.Dispatch(session1, MessageCodec.Encode(
             SessionOp.RoomCreate, JsonPayload.Encode(new RoomCreateRequest("Esra"))));
 
@@ -133,15 +125,12 @@ public class SessionModuleTests
         Assert.Equal(SessionOp.RoomState, createReply.Opcode);
         var roomState = Assert.NotNull(JsonPayload.Decode<RoomStatePayload>(createReply.Payload.Span));
 
-        // 2. Çizim deltalarını kaydet (Seq 1 ve Seq 2)
         module.Rooms.RecordDrawingDelta(session1.Id, [10, 20]);
         module.Rooms.RecordDrawingDelta(session1.Id, [30, 40]);
 
-        // 3. Bağlantı koptu
         module.OnClientDisconnected(session1.Id, services.Sessions);
         services.Sessions.Remove(session1.Id);
 
-        // 4. Yeni WebSocket oturumuyla geri bağlan ve Seq 1'den sonrasını iste
         var session2 = new ClientSession(pair2.Server);
         services.Sessions.Add(session2);
 
@@ -156,5 +145,157 @@ public class SessionModuleTests
         Assert.Equal(1, snapshot.MissedDeltas.Count);
         Assert.Equal(2u, snapshot.MissedDeltas[0].Seq);
         Assert.Equal(2u, snapshot.LatestDeltaSeq);
+    }
+
+    // --- v2 YENİ TESTLER ---
+
+    [Test("start requires >= 2 players, join blocked after start, restart allowed from Reveal")]
+    public void StartAndJoinRules()
+    {
+        var manager = new RoomManager();
+        var (room, _) = manager.CreateRoom("c1", "Esra", maxPlayers: 4, roundDurationSec: 60);
+
+        // Tek kişiyle başlayamaz
+        var (_, _, err1) = manager.StartGame("c1");
+        Assert.True(err1 is not null);
+
+        manager.JoinRoom("c2", room.RoomId, "Gulbeyaz");
+        var (_, p1, errStart) = manager.StartGame("c1");
+        Assert.True(errStart is null);
+        Assert.Equal(GamePhase.Prompting, p1);
+
+        // Oyun başladıktan sonra katılım reddedilmeli
+        var (_, _, errJoin) = manager.JoinRoom("c3", room.RoomId, "Mustafa");
+        Assert.Equal("Game already in progress.", errJoin);
+
+        // 2 adımda Reveal'a ulaş (Prompting -> Drawing -> Reveal)
+        manager.SubmitPhase("c1", "Kedi");
+        manager.SubmitPhase("c2", "Kopek");
+        manager.SubmitPhase("c1", "");
+        manager.SubmitPhase("c2", "");
+        Assert.Equal(GamePhase.Reveal, room.Phase);
+
+        // Reveal'dan tekrar başlatılabilmeli
+        var (_, pRestart, errRestart) = manager.StartGame("c1");
+        Assert.True(errRestart is null);
+        Assert.Equal(GamePhase.Prompting, pRestart);
+    }
+
+    [Test("holder rotation formula works for N=2, 3, 4 and delivers right assignments")]
+    public void HolderRotationAndAssignments()
+    {
+        foreach (int n in new[] { 2, 3, 4 })
+        {
+            var manager = new RoomManager();
+            var (room, _) = manager.CreateRoom("c0", "P0", maxPlayers: 8, roundDurationSec: 60);
+            for (int i = 1; i < n; i++)
+                manager.JoinRoom($"c{i}", room.RoomId, $"P{i}");
+
+            manager.StartGame("c0", out var tr0);
+            Assert.Equal(n, Assert.NotNull(tr0).Assignments.Count);
+
+            // Step 0: seat p holds chain p
+            for (int p = 0; p < n; p++)
+            {
+                Assert.Equal((byte)p, tr0.Assignments[p].Payload.ChainId);
+                manager.SubmitPhase($"c{p}", $"Prompt-{p}", out var trNext);
+                if (p == n - 1)
+                {
+                    // Step 1 (Drawing): seat p holds chain (p - 1 + n) % n
+                    Assert.Equal(GamePhase.Drawing, Assert.NotNull(trNext).NewPhase);
+                    for (int seat = 0; seat < n; seat++)
+                    {
+                        byte expectedChain = (byte)((seat - 1 + n) % n);
+                        Assert.Equal(expectedChain, trNext.Assignments[seat].Payload.ChainId);
+                        Assert.Equal("text", trNext.Assignments[seat].Payload.Input.Type);
+                        Assert.Equal($"Prompt-{expectedChain}", trNext.Assignments[seat].Payload.Input.Text);
+                    }
+                }
+            }
+        }
+    }
+
+    [Test("empty step 0 gets default prompt, mid-stroke disconnect counts, carry-forward works")]
+    public void CarryForwardAndDefaultPrompt()
+    {
+        var manager = new RoomManager();
+        var (room, _) = manager.CreateRoom("c0", "P0", maxPlayers: 4, roundDurationSec: 60);
+        manager.JoinRoom("c1", room.RoomId, "P1");
+        manager.JoinRoom("c2", room.RoomId, "P2");
+
+        var t0 = DateTimeOffset.UtcNow;
+        manager.StartGame("c0", out _, t0);
+
+        // Step 0: P0 boş bıraktı, P1 ve P2 yazdı
+        manager.SubmitPhase("c0", "   ", out _, t0);
+        manager.SubmitPhase("c1", "Gunes", out _, t0);
+        manager.SubmitPhase("c2", "Deniz", out var trDraw, t0);
+
+        // P0 boş bıraktığı için sunucu default prompt doldurmuş olmalı
+        Assert.True(!string.IsNullOrWhiteSpace(room.Chains[0].Steps[0].Text));
+        Assert.Equal(GamePhase.Drawing, Assert.NotNull(trDraw).NewPhase);
+
+        // Step 1 (Drawing): P0 çizgi başlattı sonra koptu (geçerli sayılmalı), P1 hiç çizmedi (carry-forward), P2 çizdi
+        var (_, c0Chain, c0Step, seq0, err0) = manager.RecordStroke("c0", [1, 2, 3], isStrokeStart: true);
+        Assert.True(err0 is null);
+        Assert.Equal(1u, seq0);
+        Assert.Equal((byte)1, c0Step);
+
+        manager.HandleDisconnect("c0", out _, t0); // Koptu ama çizimi duruyor
+        manager.SubmitPhase("c1", "", out _, t0);  // Hiç çizmedi -> carry-forward
+        manager.RecordStroke("c2", [9, 9], isStrokeStart: true);
+        manager.SubmitPhase("c2", "", out var trGuess, t0);
+
+        Assert.Equal(GamePhase.Guessing, Assert.NotNull(trGuess).NewPhase);
+
+        // P0'ın çalıştığı zincir (c0Chain) geçerli çizim içermeli, P1'in zinciri (chain 0) carry-forward olmalı
+        Assert.True(!room.Chains[c0Chain].Steps[1].CarriedForward);
+        Assert.True(room.Chains[0].Steps[1].CarriedForward);
+    }
+
+    [Test("journals are isolated per (chain, step) and timer advances expired rooms")]
+    public void SeparateJournalsAndTimerAdvance()
+    {
+        var manager = new RoomManager();
+        var (room, _) = manager.CreateRoom("c0", "P0", maxPlayers: 4, roundDurationSec: 20, textDurationSec: 10);
+        manager.JoinRoom("c1", room.RoomId, "P1");
+
+        var t0 = DateTimeOffset.UtcNow;
+        manager.StartGame("c0", out _, t0);
+
+        // 11 saniye geçince timer Prompting -> Drawing geçişini yapmalı
+        var expired1 = manager.AdvanceExpiredRooms(t0.AddSeconds(11));
+        Assert.Equal(1, expired1.Count);
+        Assert.Equal(GamePhase.Drawing, expired1[0].NewPhase);
+
+        // İki oyuncu farklı zincirlere çizdiğinde seq numaraları bağımsız 1'den başlamalı
+        var (_, chainA, _, seqA, _) = manager.RecordStroke("c0", [1], isStrokeStart: true);
+        var (_, chainB, _, seqB, _) = manager.RecordStroke("c1", [2], isStrokeStart: true);
+        Assert.True(chainA != chainB);
+        Assert.Equal(1u, seqA);
+        Assert.Equal(1u, seqB);
+
+        // 25 saniye sonra Drawing -> Reveal ve GameResult dönmeli
+        var expired2 = manager.AdvanceExpiredRooms(t0.AddSeconds(36));
+        Assert.Equal(1, expired2.Count);
+        Assert.Equal(GamePhase.Reveal, expired2[0].NewPhase);
+        Assert.True(expired2[0].GameResult is not null);
+        Assert.Equal(2, expired2[0].GameResult!.Chains.Count);
+    }
+
+    [Test("disconnect of last pending player triggers phase completion")]
+    public void CompletionRecheckOnDisconnect()
+    {
+        var manager = new RoomManager();
+        var (room, _) = manager.CreateRoom("c0", "P0", maxPlayers: 4, roundDurationSec: 60);
+        manager.JoinRoom("c1", room.RoomId, "P1");
+
+        manager.StartGame("c0");
+        manager.SubmitPhase("c0", "Kedi");
+
+        // c1 gönderim yapmadan koparsa oyun kilitlenmemeli, direkt Drawing'e geçmeli
+        manager.HandleDisconnect("c1", out var transition);
+        Assert.True(transition is not null);
+        Assert.Equal(GamePhase.Drawing, transition!.NewPhase);
     }
 }

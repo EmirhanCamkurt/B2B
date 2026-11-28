@@ -11,13 +11,15 @@ public static class SessionOp
     public static readonly OpcodeRange Range = new("session", 0x20, 0x2F);
 
     public const byte RoomCreate = 0x20; // Client -> Server: Yeni oda aç
-    public const byte RoomJoin = 0x21; // Client -> Server: Odaya katıl
+    public const byte RoomJoin = 0x21; // Client -> Server: Odaya katıl (sadece Lobby)
     public const byte RoomLeave = 0x22; // Client -> Server: Odadan çık
-    public const byte RoomState = 0x23; // Server -> Client: Odanın güncel durumu
-    public const byte GameStart = 0x24; // Client -> Server: Oyunu başlat (sadece Host)
-    public const byte PhaseSubmit = 0x25; // Client -> Server: Metin/çizim/tahmin gönder
-    public const byte PhaseChanged = 0x26; // Server -> Client: Tur değişti bildirimi
-    public const byte SyncRequest = 0x27; // Client -> Server: Reconnect / geç katılım senkronizasyonu iste
-    public const byte SyncSnapshot = 0x28; // Server -> Client: Keyframe + eksik delta paketleri
+    public const byte RoomState = 0x23; // Server -> Client: Odanın güncel durumu ve SeatOrder
+    public const byte GameStart = 0x24; // Client -> Server: Oyunu başlat (Host, Lobby veya Reveal'dan)
+    public const byte PhaseSubmit = 0x25; // Client -> Server: Metin/tahmin gönder veya çizimi bitir
+    public const byte PhaseChanged = 0x26; // Server -> Client: Tur değişti + kalan süre
+    public const byte SyncRequest = 0x27; // Client -> Server: Reconnect senkronizasyonu iste
+    public const byte SyncSnapshot = 0x28; // Server -> Client: Eksik delta paketleri
     public const byte PlayerStatus = 0x29; // Server -> Client: Oyuncu bağlandı / koptu / atıldı
+    public const byte RoundAssignment = 0x2A; // Server -> Client: Oyuncuya özel tur görevi ve girdisi
+    public const byte GameResult = 0x2B; // Server -> Client: Reveal aşamasında tüm zincirler
 }
