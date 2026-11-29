@@ -4,7 +4,12 @@ set -e
 
 INTERFACE="${1:-eth0}"
 
-sudo tc qdisc del dev "$INTERFACE" root 2>/dev/null || true
+cleanup() {
+  sudo tc qdisc del dev "$INTERFACE" root 2>/dev/null || true
+}
+
+trap cleanup EXIT
+cleanup
 
 run_profile() {
   name="$1"
@@ -14,14 +19,18 @@ run_profile() {
   if [ -n "$netem" ]; then
     sudo tc qdisc add dev "$INTERFACE" root netem $netem
   fi
-  curl -s http://localhost:8080/telemetry
+
+  curl -fsS http://localhost:8080/telemetry
   sleep 30
-  curl -s http://localhost:8080/telemetry
-  sudo tc qdisc del dev "$INTERFACE" root
+  curl -fsS http://localhost:8080/telemetry
+
+  if [ -n "$netem" ]; then
+    cleanup
+  fi
   echo
 }
 
 run_profile baseline ""
-run_profile medium-delay "delay 100ms 10ms"
-run_profile high-latency "delay 300ms 30ms"
-run_profile hostile-loss "delay 100ms 10ms loss 5%"
+run_profile "medium-delay" "delay 100ms 10ms"
+run_profile "high-latency" "delay 300ms 30ms"
+run_profile "hostile-loss" "delay 100ms 10ms loss 5%"
