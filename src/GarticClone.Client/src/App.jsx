@@ -1,55 +1,48 @@
 import { useEffect, useState } from 'react'
 import { GameSocket } from './net/GameSocket.js'
-import { SessionOp, sessionOpName } from './net/sessionOps.js'
-import { decodeJson } from '@shared/protocol.js'
-import DrawingCanvas from './components/DrawingCanvas.jsx'
+import { GameClient } from './game/GameClient.js'
+import { useGame } from './game/useGame.js'
+import Hud from './components/Hud.jsx'
+import Home from './screens/Home.jsx'
+import Lobby from './screens/Lobby.jsx'
+import TextStep from './screens/TextStep.jsx'
+import DrawStep from './screens/DrawStep.jsx'
+import Waiting from './screens/Waiting.jsx'
+import Reveal from './screens/Reveal.jsx'
+
+const SERVER_URL = import.meta.env.VITE_WS_URL ?? 'ws://localhost:8080/ws'
+
+function Screen({ game, state }) {
+  if (state.syncing) return <div className="card"><p className="muted">Rejoining your room…</p></div>
+  switch (state.phase) {
+    case 'Lobby': return <Lobby game={game} state={state} />
+    case 'Prompting':
+    case 'Guessing':
+      return state.submitted ? <Waiting state={state} /> : <TextStep key={state.roundIndex} game={game} state={state} />
+    case 'Drawing':
+      return state.submitted ? <Waiting state={state} /> : <DrawStep key={state.roundIndex} game={game} state={state} />
+    case 'Reveal': return <Reveal game={game} state={state} />
+    default: return <Home game={game} state={state} />
+  }
+}
 
 export default function App() {
-  const [sock] = useState(() => new GameSocket({ clientName: 'dev-client' }))
-  const [status, setStatus] = useState('connecting')
-  const [rtt, setRtt] = useState(null)
-  const [log, setLog] = useState([])
-  const [room, setRoom] = useState(null)
-  const [roomId, setRoomId] = useState('')
-  const [name, setName] = useState('player')
-  const [transport, setTransport] = useState('websocket')
-
-  const addLog = (line) => setLog((l) => [line, ...l].slice(0, 30))
+  const [game] = useState(() => new GameClient({ socket: new GameSocket({ url: SERVER_URL, clientName: 'web' }) }))
+  const state = useGame(game)
 
   useEffect(() => {
-    sock.on('open', () => setStatus('open'))
-    sock.on('welcome', (w) => { setStatus('ready'); addLog('WELCOME ' + JSON.stringify(w)) })
-    sock.on('close', (e) => setStatus('closed ' + e.code))
-    sock.on('rtt', (r) => setRtt(r.srtt))
-    sock.on('transport', setTransport)
-    sock.on('error', (e) => addLog('ERROR ' + JSON.stringify(e)))
-    sock.on('message', (m) => {
-      const label = sessionOpName(m.opcode)
-      if (!label) return // draw messages are handled by DrawingCanvas
-      let body = ''
-      try { body = JSON.stringify(decodeJson(m.payload)) } catch { body = `${m.payload.length} bytes` }
-      addLog(`${label} ${body}`)
-      if (m.opcode === SessionOp.ROOM_STATE) setRoom(decodeJson(m.payload))
-    })
-    sock.connect()
-    return () => sock.close()
-  }, [sock])
+    game.connect()
+    return () => game.disconnect()
+  }, [game])
 
   return (
-    <div style={{ padding: 16, fontFamily: 'monospace' }}>
-      <p>status: {status} | srtt: {rtt ? rtt.toFixed(1) + ' ms' : '-'} {room && `| room ${room.roomId} (you: ${room.yourPlayerId})`}</p>
-      <input value={name} onChange={(e) => setName(e.target.value)} placeholder="name" />
-      <button onClick={() => sock.createRoom(name)}>Create room</button>
-      <input value={roomId} onChange={(e) => setRoomId(e.target.value)} placeholder="roomId" />
-      <button onClick={() => sock.joinRoom(roomId, name)}>Join</button>
-      <button onClick={() => sock.requestTelemetry()}>Telemetry</button>
-      {room && <>
-        <button onClick={() => { sock.enableP2P(room.roomId); setTransport('webrtc') }}>P2P</button>
-        <button onClick={() => { sock.disableP2P(); setTransport('websocket') }}>WebSocket</button>
-      </>}
-      <span> transport: {transport}</span>
-      {room && <DrawingCanvas socket={sock} />}
-      <pre style={{ maxHeight: 160, overflow: 'auto' }}>{log.join('\n')}</pre>
+    <div className="app">
+      <Hud game={game} conn={state.conn} roomId={state.roomId} />
+      {state.conn === 'closed' && <div className="warn">Connection lost, retrying…</div>}
+      {state.notices.map((n) => (
+        <div key={n.id} className="notice" onClick={() => game.dismissNotice(n.id)}>{n.text}</div>
+      ))}
+      <Screen game={game} state={state} />
     </div>
   )
 }

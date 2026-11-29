@@ -61,3 +61,11 @@ export class DrawRenderer {
     if (msg.seq && msg.seq > this.lastSeq) this.lastSeq = msg.seq;
   }
 }
+
+/** Clear a canvas and redraw a full ordered message list (starts at the last clear). */
+export function replay(ctx, messages) {
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+  const r = new DrawRenderer(ctx);
+  for (const m of messages) r.apply(m);
+  return r;
+}

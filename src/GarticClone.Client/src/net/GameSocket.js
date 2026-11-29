@@ -3,6 +3,7 @@ import {
 } from '@shared/protocol.js';
 import { SessionOp } from './sessionOps.js';
 import { P2PTransport } from './P2PTransport.js';
+import { DrawOp, encodeDrawFetch } from './drawProtocol.js';
 
 const nowMs = () => performance.now();
 
@@ -110,6 +111,11 @@ export class GameSocket {
   requestSync(roomId, playerId, lastAckSeq) {
     return this.sendJson(SessionOp.SYNC_REQUEST, { roomId, playerId, lastAckSeq });
   }
+  startGame() { return this.send(SessionOp.GAME_START); }
+  leaveRoom() { return this.send(SessionOp.ROOM_LEAVE); }
+  /** content = text for Prompting/Guessing, '' for "done" while drawing. roundIndex guards against stale submits. */
+  submit(content, roundIndex) { return this.sendJson(SessionOp.PHASE_SUBMIT, { content, roundIndex }); }
+  fetchDrawing(chain, step, afterSeq) { return this.send(DrawOp.DRAW_FETCH, encodeDrawFetch(chain, step, afterSeq)); }
   requestTelemetry() { return this.send(SystemOp.TELEMETRY_REQUEST); }
   enableP2P(roomId) { this.p2p.enable(roomId); }
   disableP2P() { this.p2p.disable(); }
