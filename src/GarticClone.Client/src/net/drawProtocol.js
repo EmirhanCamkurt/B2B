@@ -1,26 +1,29 @@
 // Drawing payloads (opcodes 0x10-0x1F). All integers big-endian.
-// These ride inside the 16-byte envelope from shared-js/protocol.js.
 //
 //  C->S  STROKE_START  0x10: strokeId u16 | color u8 | thickness u8 | x u16 | y u16        (8 B)
 //  C->S  STROKE_DELTAS 0x11: strokeId u16 | originX u16 | originY u16 | n u8 | n*(dx i8, dy i8)
 //  C->S  STROKE_END    0x12: strokeId u16                                                  (2 B)
+//  C->S  DRAW_FETCH    0x13: chain u8 | step u8 | afterSeq u32
 //  C->S  CANVAS_CLEAR  0x1F: (empty)
-//  S->C  same opcodes, payload = journalSeq u32 | <the client payload above>
-//  S->C  DRAW_ACK      0x1D: journalSeq u32   (sent to the drawer after STROKE_END / CANVAS_CLEAR)
-//
-// Journal entries (SYNC_SNAPSHOT.missedDeltas[].payloadBase64) decode as:
-//  opcode u8 | flags u8 | <client payload above>
+//  S->C  relay of 0x10/0x11/0x12/0x1F: chain u8 | step u8 | seq u32 | <client payload>
+//  S->C  DRAW_DUMP     0x1C: chain u8 | step u8 | count u32 | count * (seq u32 | len u16 | entry)
+//  S->C  DRAW_ACK      0x1D: seq u32  (to the drawer, after STROKE_END / CANVAS_CLEAR)
+//  entry (journal) = opcode u8 | flags u8 | <client payload>
 
 export const DrawOp = Object.freeze({
   STROKE_START: 0x10,
   STROKE_DELTAS: 0x11,
   STROKE_END: 0x12,
+  DRAW_FETCH: 0x13,
+  DRAW_DUMP: 0x1c,
   DRAW_ACK: 0x1d,
   CANVAS_CLEAR: 0x1f,
 });
 
 export const isDrawOp = (op) => op >= 0x10 && op <= 0x1f;
 export const MAX_POINTS_PER_BATCH = 255;
+export const CANVAS_W = 800;
+export const CANVAS_H = 600;
 export const PALETTE = ['#111111', '#ffffff', '#e53935', '#fb8c00', '#fdd835', '#43a047', '#1e88e5', '#8e24aa'];
 
 export function encodeStrokeStart({ strokeId, color, thickness, x, y }) {
@@ -55,7 +58,16 @@ export function encodeStrokeEnd(strokeId) {
   return b;
 }
 
-/** Decode a client-format draw payload (no seq prefix). */
+export function encodeDrawFetch(chain, step, afterSeq) {
+  const b = new Uint8Array(6);
+  const v = new DataView(b.buffer);
+  v.setUint8(0, chain);
+  v.setUint8(1, step);
+  v.setUint32(2, afterSeq >>> 0);
+  return b;
+}
+
+/** Decode a client-format draw payload (no prefix). */
 export function decodeDrawPayload(opcode, p) {
   const v = new DataView(p.buffer, p.byteOffset, p.byteLength);
   switch (opcode) {
@@ -80,19 +92,46 @@ export function decodeDrawPayload(opcode, p) {
   }
 }
 
-/** Decode a server->client draw message: payload = seq u32 | client payload (ACK: seq only). */
+/** Server->client relay / ack. Relay: chain|step|seq|payload. Ack: seq only. */
 export function decodeBroadcast(opcode, payload) {
-  if (payload.byteLength < 4) throw new RangeError('draw message too short');
-  const seq = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0);
-  if (opcode === DrawOp.DRAW_ACK) return { type: 'ack', seq };
-  return { seq, ...decodeDrawPayload(opcode, payload.subarray(4)) };
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (opcode === DrawOp.DRAW_ACK) {
+    if (payload.byteLength < 4) throw new RangeError('DRAW_ACK too short');
+    return { type: 'ack', seq: v.getUint32(0) };
+  }
+  if (payload.byteLength < 6) throw new RangeError('draw relay too short');
+  const chain = v.getUint8(0);
+  const step = v.getUint8(1);
+  const seq = v.getUint32(2);
+  return { chain, step, seq, ...decodeDrawPayload(opcode, payload.subarray(6)) };
 }
 
-/** Decode one journal entry from a SYNC_SNAPSHOT (opcode u8 | flags u8 | payload). */
+/** One journal entry (opcode u8 | flags u8 | payload) with its journal seq. */
 export function decodeJournalEntry(seq, bytes) {
   if (bytes.byteLength < 2) throw new RangeError('journal entry too short');
   if (bytes[1] & 0x01) throw new Error('compressed journal entries not supported yet');
   return { seq, ...decodeDrawPayload(bytes[0], bytes.subarray(2)) };
+}
+
+/** DRAW_DUMP: chain u8 | step u8 | count u32 | count * (seq u32 | len u16 | entry). */
+export function decodeDump(payload) {
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (payload.byteLength < 6) throw new RangeError('DRAW_DUMP too short');
+  const chain = v.getUint8(0);
+  const step = v.getUint8(1);
+  const count = v.getUint32(2);
+  const items = [];
+  let off = 6;
+  for (let i = 0; i < count; i++) {
+    if (off + 6 > payload.byteLength) throw new RangeError('DRAW_DUMP truncated');
+    const seq = v.getUint32(off);
+    const len = v.getUint16(off + 4);
+    off += 6;
+    if (off + len > payload.byteLength) throw new RangeError('DRAW_DUMP entry truncated');
+    items.push(decodeJournalEntry(seq, payload.subarray(off, off + len)));
+    off += len;
+  }
+  return { chain, step, items };
 }
 
 export const base64ToBytes = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));

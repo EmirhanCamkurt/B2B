@@ -1,36 +1,43 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  DrawOp, PALETTE, isDrawOp, decodeBroadcast,
+  DrawOp, PALETTE, CANVAS_W, CANVAS_H,
   encodeStrokeStart, encodeStrokeDeltas, encodeStrokeEnd,
 } from '../net/drawProtocol.js'
 import { StrokeEncoder } from '../net/strokeEncoder.js'
 import { DrawRenderer } from '../net/drawRenderer.js'
 
-const W = 800
-const H = 600
 const TICK_MS = 33 // ~30 Hz batching
 
-export default function DrawingCanvas({ socket }) {
+/** Interactive canvas for the current Drawing step. Strokes are sent live as start / delta batches / end. */
+export default function DrawingBoard({ game, chainId, step, disabled }) {
   const canvasRef = useRef(null)
   const rendererRef = useRef(null)
   const encRef = useRef(new StrokeEncoder())
   const drawingRef = useRef(false)
   const timerRef = useRef(null)
+  const appliedRef = useRef(0)
   const [color, setColor] = useState(0)
   const [thickness, setThickness] = useState(4)
 
+  // Own strokes are drawn locally; this only applies journal entries that came back from the server
+  // (after a reload or reconnect), so they are drawn over whatever is already on the canvas.
   useEffect(() => {
     const r = new DrawRenderer(canvasRef.current.getContext('2d'))
     rendererRef.current = r
-    const off = socket.on('message', (m) => {
-      if (!isDrawOp(m.opcode)) return
-      try { r.apply(decodeBroadcast(m.opcode, m.payload)) } catch (e) { console.warn('bad draw message', e) }
-    })
-    return () => { off(); clearInterval(timerRef.current) }
-  }, [socket])
+    appliedRef.current = 0
+    const apply = () => {
+      for (const m of game.store.messages(chainId, step)) {
+        if (m.seq > appliedRef.current) { r.apply(m); appliedRef.current = m.seq }
+      }
+    }
+    apply()
+    return game.store.subscribe(chainId, step, apply)
+  }, [game, chainId, step])
+
+  useEffect(() => () => clearInterval(timerRef.current), [])
 
   const flush = () => {
-    for (const b of encRef.current.flush()) socket.send(DrawOp.STROKE_DELTAS, encodeStrokeDeltas(b))
+    for (const b of encRef.current.flush()) game.sendDraw(DrawOp.STROKE_DELTAS, encodeStrokeDeltas(b))
   }
 
   const pos = (ev) => {
@@ -40,13 +47,13 @@ export default function DrawingCanvas({ socket }) {
   }
 
   const onDown = (e) => {
-    if (e.button !== 0) return
+    if (disabled || e.button !== 0) return
     canvasRef.current.setPointerCapture(e.pointerId)
     const [x, y] = pos(e.nativeEvent)
     const start = encRef.current.begin(x, y, color, thickness)
     rendererRef.current.setStyle(start.strokeId, color, thickness)
     rendererRef.current.drawDot(start.strokeId, start.x, start.y)
-    socket.send(DrawOp.STROKE_START, encodeStrokeStart(start))
+    game.sendDraw(DrawOp.STROKE_START, encodeStrokeStart(start))
     drawingRef.current = true
     timerRef.current = setInterval(flush, TICK_MS)
   }
@@ -59,7 +66,7 @@ export default function DrawingCanvas({ socket }) {
     for (const ev of evs) {
       const [x, y] = pos(ev)
       const { fromX, fromY, steps } = enc.addPoint(x, y)
-      rendererRef.current.drawSteps(enc.strokeId, fromX, fromY, steps) // local echo, no waiting for the tick
+      rendererRef.current.drawSteps(enc.strokeId, fromX, fromY, steps)
     }
   }
 
@@ -68,26 +75,26 @@ export default function DrawingCanvas({ socket }) {
     drawingRef.current = false
     clearInterval(timerRef.current)
     flush()
-    socket.send(DrawOp.STROKE_END, encodeStrokeEnd(encRef.current.strokeId))
+    game.sendDraw(DrawOp.STROKE_END, encodeStrokeEnd(encRef.current.strokeId))
   }
 
   const clear = () => {
+    if (disabled) return
     rendererRef.current.apply({ type: 'clear' })
-    socket.send(DrawOp.CANVAS_CLEAR)
+    game.sendDraw(DrawOp.CANVAS_CLEAR)
   }
 
   return (
     <div>
-      <div style={{ display: 'flex', gap: 6, alignItems: 'center', margin: '8px 0' }}>
+      <div className="toolbar">
         {PALETTE.map((c, i) => (
-          <button key={c} onClick={() => setColor(i)}
-            style={{ width: 24, height: 24, background: c, border: i === color ? '3px solid #000' : '1px solid #888' }} />
+          <button key={c} className={'swatch' + (i === color ? ' on' : '')} style={{ background: c }}
+            onClick={() => setColor(i)} aria-label={`color ${i + 1}`} />
         ))}
         <input type="range" min="1" max="24" value={thickness} onChange={(e) => setThickness(+e.target.value)} />
-        <button onClick={clear}>Clear</button>
+        <button onClick={clear} disabled={disabled}>Clear</button>
       </div>
-      <canvas ref={canvasRef} width={W} height={H}
-        style={{ background: '#fff', border: '1px solid #888', touchAction: 'none', maxWidth: '100%' }}
+      <canvas ref={canvasRef} width={CANVAS_W} height={CANVAS_H} className="board"
         onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} />
     </div>
   )
