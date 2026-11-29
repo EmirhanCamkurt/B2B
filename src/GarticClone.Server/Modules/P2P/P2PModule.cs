@@ -20,9 +20,9 @@ public sealed class P2PModule(RoomManager rooms) : IModule
     public IReadOnlyDictionary<byte, MessageHandler> Handlers { get; } = new Dictionary<byte, MessageHandler>
     {
         [PeerJoin] = ctx => Join(ctx, rooms),
-        [Offer] = ctx => Relay(ctx),
-        [Answer] = ctx => Relay(ctx),
-        [IceCandidate] = ctx => Relay(ctx),
+        [Offer] = ctx => Relay(ctx, rooms),
+        [Answer] = ctx => Relay(ctx, rooms),
+        [IceCandidate] = ctx => Relay(ctx, rooms),
     };
 
     private static void Join(HandlerContext ctx, RoomManager rooms)
@@ -38,17 +38,35 @@ public sealed class P2PModule(RoomManager rooms) : IModule
             return;
         }
 
-        var peerIds = room.Players.Values
-            .Where(p => p.IsConnected && p.SessionId != ctx.Session.Id)
-            .Select(p => p.SessionId)
-            .ToArray();
+        string[] peerIds;
+        lock (room.SyncRoot)
+            peerIds = room.Players.Values
+                .Where(p => p.IsConnected && p.SessionId != ctx.Session.Id)
+                .Select(p => p.SessionId)
+                .ToArray();
         ctx.Reply(PeerList, JsonPayload.Encode(new P2PPeerListPayload(peerIds)));
+        foreach (var peerId in peerIds)
+            NotifyPeer(ctx, peerId);
     }
 
-    private static void Relay(HandlerContext ctx)
+    private static void NotifyPeer(HandlerContext ctx, string peerId) =>
+        ctx.Services.Sessions.Get(peerId)?.Send(
+            PeerList,
+            JsonPayload.Encode(new P2PPeerListPayload([ctx.Session.Id])));
+
+    private static void Relay(HandlerContext ctx, RoomManager rooms)
     {
         var signal = JsonPayload.Decode<P2PSignalPayload>(ctx.Message.Payload.Span);
-        if (signal is not null)
-            ctx.Services.Sessions.Get(signal.TargetId)?.Send(ctx.Message.Opcode, ctx.Message.Payload.Span);
+        if (signal is null || signal.FromId != ctx.Session.Id
+            || !rooms.TryGetSessionRoom(ctx.Session.Id, out var sourceRoom, out _)
+            || !rooms.TryGetSessionRoom(signal.TargetId, out var targetRoom, out _)
+            || sourceRoom.RoomId != targetRoom.RoomId)
+        {
+            ctx.Reply(SystemOp.Error, JsonPayload.Encode(new ErrorPayload(
+                "INVALID_P2P_SIGNAL", "Signal target must be a connected peer in your room.", ctx.Message.Seq)));
+            return;
+        }
+
+        ctx.Services.Sessions.Get(signal.TargetId)?.Send(ctx.Message.Opcode, ctx.Message.Payload.Span);
     }
 }

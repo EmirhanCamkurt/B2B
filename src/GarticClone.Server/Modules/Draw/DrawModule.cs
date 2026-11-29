@@ -6,9 +6,7 @@ using GarticClone.Server.Protocol.Opcodes;
 namespace GarticClone.Server.Modules.Draw;
 
 /// <summary>
-/// Journals every drawing message in the room's DeltaRingBuffer and relays it to the other players.
-/// Live relay payload = journalSeq (u32 BE) + the client's original payload.
-/// Journal entry     = opcode (1B) + flags (1B) + the client's original payload.
+/// Journals drawing messages by (chain, step) and relays them with the journal sequence.
 /// </summary>
 public sealed class DrawModule : IModule
 {
@@ -26,6 +24,7 @@ public sealed class DrawModule : IModule
             [DrawOp.StrokeDeltas] = OnDraw,
             [DrawOp.StrokeEnd] = OnDraw,
             [DrawOp.CanvasClear] = OnDraw,
+            [DrawOp.DrawFetch] = OnFetch,
         };
     }
 
@@ -39,43 +38,80 @@ public sealed class DrawModule : IModule
             SendError(ctx, "INVALID_DRAW", $"Malformed {OpcodeRegistry.NameOf(msg.Opcode)} payload.");
             return;
         }
-        if (!_rooms.TryGetSessionRoom(ctx.Session.Id, out var room, out _))
-        {
-            SendError(ctx, "NOT_IN_ROOM", "Join a room before drawing.");
-            return;
-        }
-
         var entry = new byte[2 + payload.Length];
         entry[0] = msg.Opcode;
         entry[1] = (byte)msg.Flags;
         payload.CopyTo(entry.AsSpan(2));
 
-        var wire = new byte[4 + payload.Length];
-        payload.CopyTo(wire.AsSpan(4));
-
-        uint seq;
-        // One lock around append + broadcast keeps relay order identical to journal order.
-        lock (room.SyncRoot)
+        var (room, chain, step, seq, error) = _rooms.RecordStroke(
+            ctx.Session.Id,
+            entry,
+            isStrokeStart: msg.Opcode == DrawOp.StrokeStart,
+            isClear: msg.Opcode == DrawOp.CanvasClear);
+        if (error is not null || room is null)
         {
-            if (msg.Opcode == DrawOp.CanvasClear) room.DeltaJournal.Clear();
-            seq = room.DeltaJournal.Append(entry);
-            BinaryPrimitives.WriteUInt32BigEndian(wire, seq);
-
-            // TODO(compression): pass msg.Flags through once Broadcast accepts flags.
-            ctx.Services.Sessions.Broadcast(
-                msg.Opcode,
-                wire,
-                filter: s => room.HasActiveSession(s.Id),
-                exceptId: ctx.Session.Id);
+            SendError(ctx, "DRAW_REJECTED", error ?? "Unable to record drawing.");
+            return;
         }
 
-        // The drawer doesn't get its own strokes back; an ack at stroke end lets it advance LastAckSeq.
+        var wire = new byte[6 + payload.Length];
+        wire[0] = chain;
+        wire[1] = step;
+        BinaryPrimitives.WriteUInt32BigEndian(wire.AsSpan(2), seq);
+        payload.CopyTo(wire.AsSpan(6));
+        ctx.Services.Sessions.Broadcast(
+            msg.Opcode,
+            wire,
+            msg.Flags,
+            filter: s => room.HasActiveSession(s.Id),
+            exceptId: ctx.Session.Id);
+
         if (msg.Opcode is DrawOp.StrokeEnd or DrawOp.CanvasClear)
         {
             var ack = new byte[4];
             BinaryPrimitives.WriteUInt32BigEndian(ack, seq);
             ctx.Reply(DrawOp.DrawAck, ack);
         }
+    }
+
+    private void OnFetch(HandlerContext ctx)
+    {
+        var payload = ctx.Message.Payload.Span;
+        if (payload.Length != 6)
+        {
+            SendError(ctx, "INVALID_DRAW_FETCH", "DrawFetch payload must be 6 bytes.");
+            return;
+        }
+
+        byte chain = payload[0];
+        byte step = payload[1];
+        uint afterSeq = BinaryPrimitives.ReadUInt32BigEndian(payload[2..]);
+        if (!_rooms.TryGetJournalForFetch(ctx.Session.Id, chain, step, out var journal, out var error))
+        {
+            SendError(ctx, "DRAW_FETCH_FAILED", error ?? "Unable to fetch drawing.");
+            return;
+        }
+
+        var entries = journal?.GetEntriesAfter(afterSeq) ?? [];
+        int length = 6 + entries.Sum(e => 6 + e.Payload.Length);
+        var dump = new byte[length];
+        dump[0] = chain;
+        dump[1] = step;
+        BinaryPrimitives.WriteUInt32BigEndian(dump.AsSpan(2), (uint)entries.Count);
+        int offset = 6;
+        foreach (var item in entries)
+        {
+            if (item.Payload.Length > ushort.MaxValue)
+            {
+                SendError(ctx, "DRAW_FETCH_FAILED", "Journal entry exceeds the dump format limit.");
+                return;
+            }
+            BinaryPrimitives.WriteUInt32BigEndian(dump.AsSpan(offset), item.Seq);
+            BinaryPrimitives.WriteUInt16BigEndian(dump.AsSpan(offset + 4), (ushort)item.Payload.Length);
+            item.Payload.CopyTo(dump, offset + 6);
+            offset += 6 + item.Payload.Length;
+        }
+        ctx.Reply(DrawOp.DrawDump, dump);
     }
 
     private static bool IsValid(byte opcode, ReadOnlySpan<byte> p) => opcode switch

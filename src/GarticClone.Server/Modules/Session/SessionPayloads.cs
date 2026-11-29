@@ -72,7 +72,8 @@ public sealed record RoundAssignmentPayload(
     string Kind,          // "Prompting" | "Drawing" | "Guessing"
     byte ChainId,
     int RemainingSec,
-    AssignmentInputDto Input);
+    AssignmentInputDto Input,
+    uint CurrentDrawSeq = 0);
 
 public sealed record StepResultDto(
     int Step,

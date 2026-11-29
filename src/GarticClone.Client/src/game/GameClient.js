@@ -76,6 +76,8 @@ export class GameClient {
   startGame() { this.socket.startGame(); }
   leaveRoom() {
     this.socket.leaveRoom();
+    this.socket.disableP2P();
+    this.socket.clearDrawContext();
     this.#resetToHome();
   }
   /** Submit text (Prompting/Guessing) or "done" (Drawing, text = ''). */
@@ -121,6 +123,8 @@ export class GameClient {
     } catch { /* storage may be unavailable */ }
   }
   #resetToHome(message) {
+    this.socket.disableP2P();
+    this.socket.clearDrawContext();
     this.store.clearAll();
     this.#pendingDeltas = null;
     this.#set({ ...INITIAL, conn: this.#state.conn, clientId: this.#state.clientId, name: this.#state.name, streamingEnabled: this.#state.streamingEnabled, notices: this.#state.notices });
@@ -151,7 +155,10 @@ export class GameClient {
 
   #onWelcome(w) {
     this.#set({ conn: 'ready', clientId: w.clientId });
-    if (this.#session) this.#requestSync();
+    if (this.#session) {
+      this.socket.enableP2P(this.#session.roomId);
+      this.#requestSync();
+    }
   }
 
   #requestSync() {
@@ -205,6 +212,7 @@ export class GameClient {
   }
 
   #onRoomState(r) {
+    if (r.roomId) this.socket.enableP2P(r.roomId);
     const stale = this.#isStale(r.phase, r.roundIndex);
     const patch = {
       roomId: r.roomId, playerId: r.yourPlayerId, players: r.players, seatOrder: r.seatOrder ?? [],
@@ -233,6 +241,8 @@ export class GameClient {
       submitted,
       deadlineAt: this.now() + a.remainingSec * 1000,
     });
+    if (a.kind === 'Drawing') this.socket.setDrawContext(a.chainId, a.step, a.currentDrawSeq ?? 0);
+    else this.socket.clearDrawContext();
     if (this.#pendingDeltas && a.kind === 'Drawing') {
       this.store.addMany(a.chainId, a.step, this.#pendingDeltas);
     }
@@ -272,7 +282,10 @@ export class GameClient {
     const msg = decodeBroadcast(m.opcode, m.payload);
     if (msg.type === 'ack') {
       const a = this.#state.assignment;
-      if (a && a.kind === 'Drawing') this.store.ack(a.chainId, a.step, msg.seq);
+      if (a && a.kind === 'Drawing') {
+        this.store.ack(a.chainId, a.step, msg.seq);
+        this.socket.ackDrawSeq(msg.seq);
+      }
       return;
     }
     this.store.add(msg.chain, msg.step, msg);

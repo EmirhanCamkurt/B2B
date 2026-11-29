@@ -30,6 +30,7 @@ export class GameSocket {
     this.retry = 0;
     this.listeners = new Map();
     this.pingTimer = null;
+    this.drawContext = null;
     this.p2p = new P2PTransport(this);
     this.stats = {
       bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0,
@@ -63,6 +64,7 @@ export class GameSocket {
     ws.onerror = () => {};
     ws.onclose = (e) => {
       clearInterval(this.pingTimer);
+      this.p2p.disable();
       this.emit('close', { code: e.code, reason: e.reason });
       if (this.autoReconnect && !this.closedByUser) {
         const delay = Math.min(500 * 2 ** this.retry++, 5000);
@@ -74,28 +76,36 @@ export class GameSocket {
   close() {
     this.closedByUser = true;
     clearInterval(this.pingTimer);
+    this.p2p.disable();
     this.ws?.close(1000);
   }
 
   send(opcode, payload = new Uint8Array(0), flags = 0) {
+    if (!this.isOpen) return false;
     const msg = encodeMessage({
       opcode, flags, payload,
       seq: this.seq++ >>> 0,
       timestamp: Math.round(nowMs()) >>> 0,
     });
-    if (opcode >= 0x10 && opcode <= 0x1f && this.p2p.enabled) {
-      const sent = this.p2p.send(msg);
-      if (sent) {
-        this.stats.bytesOut += msg.byteLength;
-        this.stats.msgsOut++;
-        this.emit('transport', 'webrtc');
-        return true;
-      }
+    let usedP2P = false;
+    if ([DrawOp.STROKE_START, DrawOp.STROKE_DELTAS, DrawOp.STROKE_END, DrawOp.CANVAS_CLEAR].includes(opcode)
+      && this.p2p.enabled && this.drawContext) {
+      const { chain, step } = this.drawContext;
+      const drawSeq = this.drawContext.seq = (this.drawContext.seq + 1) >>> 0;
+      const p2pPayload = new Uint8Array(6 + payload.byteLength);
+      p2pPayload[0] = chain;
+      p2pPayload[1] = step;
+      new DataView(p2pPayload.buffer).setUint32(2, drawSeq);
+      p2pPayload.set(payload, 6);
+      usedP2P = this.p2p.send(encodeMessage({
+        opcode, flags, payload: p2pPayload,
+        seq: msg.seq, timestamp: msg.timestamp,
+      }));
     }
-    if (!this.isOpen) return false;
     this.ws.send(msg);
     this.stats.bytesOut += msg.byteLength;
     this.stats.msgsOut++;
+    this.emit('transport', usedP2P ? 'webrtc+websocket' : 'websocket');
     return true;
   }
 
@@ -117,6 +127,11 @@ export class GameSocket {
   submit(content, roundIndex) { return this.sendJson(SessionOp.PHASE_SUBMIT, { content, roundIndex }); }
   fetchDrawing(chain, step, afterSeq) { return this.send(DrawOp.DRAW_FETCH, encodeDrawFetch(chain, step, afterSeq)); }
   requestTelemetry() { return this.send(SystemOp.TELEMETRY_REQUEST); }
+  setDrawContext(chain, step, seq = 0) { this.drawContext = { chain, step, seq: seq >>> 0 }; }
+  clearDrawContext() { this.drawContext = null; }
+  ackDrawSeq(seq) {
+    if (this.drawContext && seq > this.drawContext.seq) this.drawContext.seq = seq;
+  }
   enableP2P(roomId) { this.p2p.enable(roomId); }
   disableP2P() { this.p2p.disable(); }
 

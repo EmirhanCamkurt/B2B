@@ -456,6 +456,9 @@ public sealed class RoomManager
         int step = room.CurrentStep;
         byte chainId = room.GetChainForSeatUnsafe(seat, step);
         var input = room.GetInputForStepUnsafe(chainId, step);
+        uint currentDrawSeq = room.Phase == GamePhase.Drawing
+            ? room.Chains[chainId].Steps[step].LastSeq
+            : 0;
 
         return new RoundAssignmentPayload(
             RoomId: room.RoomId,
@@ -464,7 +467,8 @@ public sealed class RoomManager
             Kind: room.Phase.ToString(),
             ChainId: chainId,
             RemainingSec: room.GetRemainingSecondsUnsafe(now),
-            Input: input);
+            Input: input,
+            CurrentDrawSeq: currentDrawSeq);
     }
 
     private static GameResultPayload BuildGameResultUnsafe(Room room)
