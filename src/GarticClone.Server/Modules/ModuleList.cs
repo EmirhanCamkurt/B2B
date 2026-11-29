@@ -1,7 +1,6 @@
 using GarticClone.Server.Modules.Core;
 using GarticClone.Server.Modules.Draw;
 using GarticClone.Server.Modules.Session;
-using GarticClone.Server.Modules.P2P;
 using GarticClone.Server.Protocol;
 
 namespace GarticClone.Server.Modules;
@@ -17,7 +16,6 @@ public static class ModuleList
             new SystemModule(),
             session,
             new DrawModule(session.Rooms),
-            new P2PModule(session.Rooms),
         ];
     }
 }

@@ -12,7 +12,6 @@ export default function App() {
   const [room, setRoom] = useState(null)
   const [roomId, setRoomId] = useState('')
   const [name, setName] = useState('player')
-  const [transport, setTransport] = useState('websocket')
 
   const addLog = (line) => setLog((l) => [line, ...l].slice(0, 30))
 
@@ -21,7 +20,6 @@ export default function App() {
     sock.on('welcome', (w) => { setStatus('ready'); addLog('WELCOME ' + JSON.stringify(w)) })
     sock.on('close', (e) => setStatus('closed ' + e.code))
     sock.on('rtt', (r) => setRtt(r.srtt))
-    sock.on('transport', setTransport)
     sock.on('error', (e) => addLog('ERROR ' + JSON.stringify(e)))
     sock.on('message', (m) => {
       const label = sessionOpName(m.opcode)
@@ -43,11 +41,6 @@ export default function App() {
       <input value={roomId} onChange={(e) => setRoomId(e.target.value)} placeholder="roomId" />
       <button onClick={() => sock.joinRoom(roomId, name)}>Join</button>
       <button onClick={() => sock.requestTelemetry()}>Telemetry</button>
-      {room && <>
-        <button onClick={() => { sock.enableP2P(room.roomId); setTransport('webrtc') }}>P2P</button>
-        <button onClick={() => { sock.disableP2P(); setTransport('websocket') }}>WebSocket</button>
-      </>}
-      <span> transport: {transport}</span>
       {room && <DrawingCanvas socket={sock} />}
       <pre style={{ maxHeight: 160, overflow: 'auto' }}>{log.join('\n')}</pre>
     </div>
