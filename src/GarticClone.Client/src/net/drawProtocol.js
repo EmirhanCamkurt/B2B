@@ -26,7 +26,33 @@ export const isDrawOp = (op) => op >= 0x10 && op <= 0x1f;
 export const MAX_POINTS_PER_BATCH = 255;
 export const CANVAS_W = 800;
 export const CANVAS_H = 600;
-export const PALETTE = ['#111111', '#ffffff', '#e53935', '#fb8c00', '#fdd835', '#43a047', '#1e88e5', '#8e24aa'];
+// The wire carries the color as one byte (an index into PALETTE), so there are exactly 256 colors.
+// Entries 0-7 are the quick swatches (unchanged); then a 6x6x6 color cube; then 32 greys.
+const BASE_COLORS = ['#111111', '#ffffff', '#e53935', '#fb8c00', '#fdd835', '#43a047', '#1e88e5', '#8e24aa'];
+const hex2 = (n) => n.toString(16).padStart(2, '0');
+function buildPalette() {
+  const out = [...BASE_COLORS];
+  const levels = [0, 51, 102, 153, 204, 255];
+  for (const r of levels) for (const g of levels) for (const b of levels) out.push(`#${hex2(r)}${hex2(g)}${hex2(b)}`);
+  for (let i = 0; i < 32; i++) { const v = Math.round((255 * (i + 1)) / 33); out.push(`#${hex2(v)}${hex2(v)}${hex2(v)}`); }
+  return out;
+}
+export const PALETTE = buildPalette();
+const PALETTE_RGB = PALETTE.map((h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)));
+
+/** Index of the palette color closest to a #rrggbb color (what a color picker value is snapped to). */
+export function nearestPaletteIndex(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex ?? '');
+  if (!m) return 0;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16));
+  let best = 0;
+  let bestD = Infinity;
+  PALETTE_RGB.forEach(([pr, pg, pb], i) => {
+    const d = (pr - r) ** 2 + (pg - g) ** 2 + (pb - b) ** 2;
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  return best;
+}
 
 export function encodeStrokeStart({ strokeId, color, thickness, x, y }) {
   const b = new Uint8Array(8);

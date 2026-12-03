@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  DrawOp, PALETTE, CANVAS_W, CANVAS_H,
+  DrawOp, PALETTE, CANVAS_W, CANVAS_H, nearestPaletteIndex,
   encodeStrokeStart, encodeStrokeDeltas, encodeStrokeEnd, encodeStrokeUndo,
 } from '../net/drawProtocol.js'
 import { StrokeEncoder } from '../net/strokeEncoder.js'
 import { StrokeHistory } from '../net/strokeHistory.js'
 import { DrawRenderer } from '../net/drawRenderer.js'
+import { useFit } from './useFit.js'
 
 const TICK_MS = 33 // ~30 Hz batching
 
@@ -19,7 +20,9 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   const timerRef = useRef(null)
   const appliedRef = useRef(0)
   const undoRef = useRef(() => {})
-  const [color, setColor] = useState(0)
+  const [stageRef, size] = useFit(CANVAS_W / CANVAS_H)
+  const [color, setColor] = useState(0)          // palette index, this is what goes on the wire
+  const [picked, setPicked] = useState(PALETTE[0]) // raw value of the color input (kept unsnapped so the picker does not jump)
   const [thickness, setThickness] = useState(4)
   const [strokeCount, setStrokeCount] = useState(0)
   const [isDrawing, setIsDrawing] = useState(false)
@@ -58,6 +61,9 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+
+  const pickSwatch = (i) => { setColor(i); setPicked(PALETTE[i]) }
+  const pickCustom = (hex) => { setPicked(hex); setColor(nearestPaletteIndex(hex)) }
 
   const flush = () => {
     for (const b of encRef.current.flush()) game.sendDraw(DrawOp.STROKE_DELTAS, encodeStrokeDeltas(b))
@@ -126,18 +132,24 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   undoRef.current = undo
 
   return (
-    <div>
+    <div className="board-wrap">
       <div className="toolbar">
-        {PALETTE.map((c, i) => (
+        {PALETTE.slice(0, 8).map((c, i) => (
           <button key={c} className={'swatch' + (i === color ? ' on' : '')} style={{ background: c }}
-            onClick={() => setColor(i)} aria-label={`color ${i + 1}`} />
+            onClick={() => pickSwatch(i)} aria-label={`color ${i + 1}`} />
         ))}
-        <input type="range" min="1" max="24" value={thickness} onChange={(e) => setThickness(+e.target.value)} />
+        <label className="picker" title="Pick any color (snapped to the nearest of 256)">
+          <input type="color" value={picked} onChange={(e) => pickCustom(e.target.value)} />
+        </label>
+        <span className="current" style={{ background: PALETTE[color] }} title={`In use: ${PALETTE[color]}`} />
+        <input type="range" min="1" max="24" value={thickness} onChange={(e) => setThickness(+e.target.value)} aria-label="brush size" />
         <button onClick={undo} disabled={disabled || isDrawing || strokeCount === 0}>Undo</button>
         <button onClick={clear} disabled={disabled || isDrawing}>Clear</button>
       </div>
-      <canvas ref={canvasRef} width={CANVAS_W} height={CANVAS_H} className="board"
-        onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} />
+      <div className="stage" ref={stageRef}>
+        <canvas ref={canvasRef} width={CANVAS_W} height={CANVAS_H} className="board" style={{ width: size.w, height: size.h }}
+          onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} />
+      </div>
     </div>
   )
 }
