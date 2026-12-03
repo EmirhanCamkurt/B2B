@@ -4,6 +4,7 @@
 //  C->S  STROKE_DELTAS 0x11: strokeId u16 | originX u16 | originY u16 | n u8 | n*(dx i8, dy i8)
 //  C->S  STROKE_END    0x12: strokeId u16                                                  (2 B)
 //  C->S  DRAW_FETCH    0x13: chain u8 | step u8 | afterSeq u32
+//  C->S  STROKE_UNDO   0x14: strokeId u16                                                  (2 B)
 //  C->S  CANVAS_CLEAR  0x1F: (empty)
 //  S->C  relay of 0x10/0x11/0x12/0x1F: chain u8 | step u8 | seq u32 | <client payload>
 //  S->C  DRAW_DUMP     0x1C: chain u8 | step u8 | count u32 | count * (seq u32 | len u16 | entry)
@@ -15,6 +16,7 @@ export const DrawOp = Object.freeze({
   STROKE_DELTAS: 0x11,
   STROKE_END: 0x12,
   DRAW_FETCH: 0x13,
+  STROKE_UNDO: 0x14,
   DRAW_DUMP: 0x1c,
   DRAW_ACK: 0x1d,
   CANVAS_CLEAR: 0x1f,
@@ -58,6 +60,12 @@ export function encodeStrokeEnd(strokeId) {
   return b;
 }
 
+export function encodeStrokeUndo(strokeId) {
+  const b = new Uint8Array(2);
+  new DataView(b.buffer).setUint16(0, strokeId);
+  return b;
+}
+
 export function encodeDrawFetch(chain, step, afterSeq) {
   const b = new Uint8Array(6);
   const v = new DataView(b.buffer);
@@ -85,6 +93,9 @@ export function decodeDrawPayload(opcode, p) {
     case DrawOp.STROKE_END:
       if (p.byteLength !== 2) throw new RangeError('bad STROKE_END length');
       return { type: 'end', strokeId: v.getUint16(0) };
+    case DrawOp.STROKE_UNDO:
+      if (p.byteLength !== 2) throw new RangeError('bad STROKE_UNDO length');
+      return { type: 'undo', strokeId: v.getUint16(0) };
     case DrawOp.CANVAS_CLEAR:
       return { type: 'clear' };
     default:

@@ -88,7 +88,7 @@ export class GameSocket {
       timestamp: Math.round(nowMs()) >>> 0,
     });
     let usedP2P = false;
-    if ([DrawOp.STROKE_START, DrawOp.STROKE_DELTAS, DrawOp.STROKE_END, DrawOp.CANVAS_CLEAR].includes(opcode)
+    if ([DrawOp.STROKE_START, DrawOp.STROKE_DELTAS, DrawOp.STROKE_END, DrawOp.STROKE_UNDO, DrawOp.CANVAS_CLEAR].includes(opcode)
       && this.p2p.enabled && this.drawContext) {
       const { chain, step } = this.drawContext;
       const drawSeq = this.drawContext.seq = (this.drawContext.seq + 1) >>> 0;

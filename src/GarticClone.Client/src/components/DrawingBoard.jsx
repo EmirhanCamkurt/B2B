@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   DrawOp, PALETTE, CANVAS_W, CANVAS_H,
-  encodeStrokeStart, encodeStrokeDeltas, encodeStrokeEnd,
+  encodeStrokeStart, encodeStrokeDeltas, encodeStrokeEnd, encodeStrokeUndo,
 } from '../net/drawProtocol.js'
 import { StrokeEncoder } from '../net/strokeEncoder.js'
+import { StrokeHistory } from '../net/strokeHistory.js'
 import { DrawRenderer } from '../net/drawRenderer.js'
 
 const TICK_MS = 33 // ~30 Hz batching
@@ -13,28 +14,50 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   const canvasRef = useRef(null)
   const rendererRef = useRef(null)
   const encRef = useRef(new StrokeEncoder())
+  const historyRef = useRef(new StrokeHistory())
   const drawingRef = useRef(false)
   const timerRef = useRef(null)
   const appliedRef = useRef(0)
+  const undoRef = useRef(() => {})
   const [color, setColor] = useState(0)
   const [thickness, setThickness] = useState(4)
+  const [strokeCount, setStrokeCount] = useState(0)
+  const [isDrawing, setIsDrawing] = useState(false)
 
   // Own strokes are drawn locally; this only applies journal entries that came back from the server
-  // (after a reload or reconnect), so they are drawn over whatever is already on the canvas.
+  // (after a reload or reconnect). They also go into the stroke history so Undo covers them.
   useEffect(() => {
     const r = new DrawRenderer(canvasRef.current.getContext('2d'))
     rendererRef.current = r
+    historyRef.current.clear()
+    setStrokeCount(0)
     appliedRef.current = 0
     const apply = () => {
       for (const m of game.store.messages(chainId, step)) {
-        if (m.seq > appliedRef.current) { r.apply(m); appliedRef.current = m.seq }
+        if (m.seq > appliedRef.current) {
+          historyRef.current.applyRemote(m, r)
+          appliedRef.current = m.seq
+        }
       }
+      setStrokeCount(historyRef.current.size)
     }
     apply()
     return game.store.subscribe(chainId, step, apply)
   }, [game, chainId, step])
 
   useEffect(() => () => clearInterval(timerRef.current), [])
+
+  // Ctrl/Cmd+Z, unless the user is typing in a form control.
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !/^(input|textarea)$/i.test(e.target.tagName)) {
+        e.preventDefault()
+        undoRef.current()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   const flush = () => {
     for (const b of encRef.current.flush()) game.sendDraw(DrawOp.STROKE_DELTAS, encodeStrokeDeltas(b))
@@ -51,10 +74,12 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     canvasRef.current.setPointerCapture(e.pointerId)
     const [x, y] = pos(e.nativeEvent)
     const start = encRef.current.begin(x, y, color, thickness)
+    historyRef.current.begin(start)
     rendererRef.current.setStyle(start.strokeId, color, thickness)
     rendererRef.current.drawDot(start.strokeId, start.x, start.y)
     game.sendDraw(DrawOp.STROKE_START, encodeStrokeStart(start))
     drawingRef.current = true
+    setIsDrawing(true)
     timerRef.current = setInterval(flush, TICK_MS)
   }
 
@@ -66,6 +91,7 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     for (const ev of evs) {
       const [x, y] = pos(ev)
       const { fromX, fromY, steps } = enc.addPoint(x, y)
+      historyRef.current.addSteps(enc.strokeId, steps)
       rendererRef.current.drawSteps(enc.strokeId, fromX, fromY, steps)
     }
   }
@@ -76,13 +102,28 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     clearInterval(timerRef.current)
     flush()
     game.sendDraw(DrawOp.STROKE_END, encodeStrokeEnd(encRef.current.strokeId))
+    setIsDrawing(false)
+    setStrokeCount(historyRef.current.size)
   }
 
   const clear = () => {
-    if (disabled) return
+    if (disabled || drawingRef.current) return
+    historyRef.current.clear()
     rendererRef.current.apply({ type: 'clear' })
     game.sendDraw(DrawOp.CANVAS_CLEAR)
+    setStrokeCount(0)
   }
+
+  // Undo: drop the last stroke, repaint, and tell the server which one with a single STROKE_UNDO message.
+  const undo = () => {
+    const h = historyRef.current
+    if (disabled || drawingRef.current || h.size === 0) return
+    const removed = h.undo()
+    h.paint(rendererRef.current)
+    game.sendDraw(DrawOp.STROKE_UNDO, encodeStrokeUndo(removed.strokeId))
+    setStrokeCount(h.size)
+  }
+  undoRef.current = undo
 
   return (
     <div>
@@ -92,7 +133,8 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
             onClick={() => setColor(i)} aria-label={`color ${i + 1}`} />
         ))}
         <input type="range" min="1" max="24" value={thickness} onChange={(e) => setThickness(+e.target.value)} />
-        <button onClick={clear} disabled={disabled}>Clear</button>
+        <button onClick={undo} disabled={disabled || isDrawing || strokeCount === 0}>Undo</button>
+        <button onClick={clear} disabled={disabled || isDrawing}>Clear</button>
       </div>
       <canvas ref={canvasRef} width={CANVAS_W} height={CANVAS_H} className="board"
         onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} />
