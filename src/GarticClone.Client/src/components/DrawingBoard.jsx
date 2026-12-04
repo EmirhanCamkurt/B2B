@@ -7,10 +7,11 @@ import { StrokeEncoder } from '../net/strokeEncoder.js'
 import { StrokeHistory } from '../net/strokeHistory.js'
 import { DrawRenderer } from '../net/drawRenderer.js'
 import { useFit } from './useFit.js'
+import { BATCH_RATES, DEFAULT_BATCH_RATE, tickIntervalMs } from '../net/batching.js'
 
-const TICK_MS = 33 // ~30 Hz batching
 const SMOOTHING_DEFAULT = false // off: lines are sent exactly as drawn
 let rememberedSmoothing = SMOOTHING_DEFAULT // keeps the player's choice across steps
+let rememberedRate = DEFAULT_BATCH_RATE      // batching rate (Hz), also kept across steps
 
 /** Interactive canvas for the current Drawing step. Strokes are sent live as start / delta batches / end. */
 export default function DrawingBoard({ game, chainId, step, disabled }) {
@@ -20,6 +21,8 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   const historyRef = useRef(new StrokeHistory())
   const drawingRef = useRef(false)
   const timerRef = useRef(null)
+  const rateRef = useRef(rememberedRate)
+  const tickInfoRef = useRef({ start: 0, ticks: 0 })
   const appliedRef = useRef(0)
   const undoRef = useRef(() => {})
   const [stageRef, size] = useFit(CANVAS_W / CANVAS_H)
@@ -30,6 +33,8 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   const [isDrawing, setIsDrawing] = useState(false)
   const [smooth, setSmooth] = useState(rememberedSmoothing)
   const [stats, setStats] = useState({ samples: 0, dropped: 0 })
+  const [rate, setRate] = useState(rememberedRate)
+  const [measuredHz, setMeasuredHz] = useState(null)
 
   // Own strokes are drawn locally; this only applies journal entries that came back from the server
   // (after a reload or reconnect). They also go into the stroke history so Undo covers them.
@@ -55,6 +60,7 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   useEffect(() => () => clearInterval(timerRef.current), [])
 
   useEffect(() => { encRef.current.smoothing = smooth; rememberedSmoothing = smooth }, [smooth])
+  useEffect(() => { rateRef.current = rate; rememberedRate = rate }, [rate])
 
   // Ctrl/Cmd+Z, unless the user is typing in a form control.
   useEffect(() => {
@@ -92,7 +98,9 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     game.sendDraw(DrawOp.STROKE_START, encodeStrokeStart(start))
     drawingRef.current = true
     setIsDrawing(true)
-    timerRef.current = setInterval(flush, TICK_MS)
+    // The rate chosen when the stroke starts is used for the whole stroke.
+    tickInfoRef.current = { start: performance.now(), ticks: 0 }
+    timerRef.current = setInterval(() => { tickInfoRef.current.ticks++; flush() }, tickIntervalMs(rateRef.current))
   }
 
   const onMove = (e) => {
@@ -124,6 +132,9 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     setIsDrawing(false)
     setStrokeCount(historyRef.current.size)
     setStats({ samples: enc.stats.samples, dropped: enc.stats.dropped })
+    const { start, ticks } = tickInfoRef.current
+    const secs = (performance.now() - start) / 1000
+    if (secs > 0.4) setMeasuredHz(ticks / secs)
   }
 
   const clear = () => {
@@ -157,6 +168,12 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
         </label>
         <span className="current" style={{ background: PALETTE[color] }} title={`In use: ${PALETTE[color]}`} />
         <input type="range" min="1" max="24" value={thickness} onChange={(e) => setThickness(+e.target.value)} aria-label="brush size" />
+        <label className="check" title="How often your strokes are sent to the other players. 60 Hz = finer batches, more messages.">
+          <select value={rate} onChange={(e) => setRate(+e.target.value)} aria-label="batching rate">
+            {BATCH_RATES.map((r) => <option key={r} value={r}>{r} Hz</option>)}
+          </select>
+        </label>
+        {measuredHz && <span className="muted small" title="Measured over your last stroke">~{measuredHz.toFixed(0)} Hz</span>}
         <label className="check" title="Lightly smooth your lines and drop sub-pixel jitter. Off = lines are sent exactly as drawn.">
           <input type="checkbox" checked={smooth} onChange={(e) => setSmooth(e.target.checked)} /> Smooth
         </label>
