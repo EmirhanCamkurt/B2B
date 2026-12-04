@@ -9,6 +9,8 @@ import { DrawRenderer } from '../net/drawRenderer.js'
 import { useFit } from './useFit.js'
 
 const TICK_MS = 33 // ~30 Hz batching
+const SMOOTHING_DEFAULT = false // off: lines are sent exactly as drawn
+let rememberedSmoothing = SMOOTHING_DEFAULT // keeps the player's choice across steps
 
 /** Interactive canvas for the current Drawing step. Strokes are sent live as start / delta batches / end. */
 export default function DrawingBoard({ game, chainId, step, disabled }) {
@@ -26,6 +28,8 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   const [thickness, setThickness] = useState(4)
   const [strokeCount, setStrokeCount] = useState(0)
   const [isDrawing, setIsDrawing] = useState(false)
+  const [smooth, setSmooth] = useState(rememberedSmoothing)
+  const [stats, setStats] = useState({ samples: 0, dropped: 0 })
 
   // Own strokes are drawn locally; this only applies journal entries that came back from the server
   // (after a reload or reconnect). They also go into the stroke history so Undo covers them.
@@ -49,6 +53,8 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
   }, [game, chainId, step])
 
   useEffect(() => () => clearInterval(timerRef.current), [])
+
+  useEffect(() => { encRef.current.smoothing = smooth; rememberedSmoothing = smooth }, [smooth])
 
   // Ctrl/Cmd+Z, unless the user is typing in a form control.
   useEffect(() => {
@@ -106,10 +112,18 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
     if (!drawingRef.current) return
     drawingRef.current = false
     clearInterval(timerRef.current)
+    // With smoothing on, end the line exactly where the pointer was released.
+    const enc = encRef.current
+    const tail = enc.finish()
+    if (tail.steps.length) {
+      historyRef.current.addSteps(enc.strokeId, tail.steps)
+      rendererRef.current.drawSteps(enc.strokeId, tail.fromX, tail.fromY, tail.steps)
+    }
     flush()
     game.sendDraw(DrawOp.STROKE_END, encodeStrokeEnd(encRef.current.strokeId))
     setIsDrawing(false)
     setStrokeCount(historyRef.current.size)
+    setStats({ samples: enc.stats.samples, dropped: enc.stats.dropped })
   }
 
   const clear = () => {
@@ -143,6 +157,10 @@ export default function DrawingBoard({ game, chainId, step, disabled }) {
         </label>
         <span className="current" style={{ background: PALETTE[color] }} title={`In use: ${PALETTE[color]}`} />
         <input type="range" min="1" max="24" value={thickness} onChange={(e) => setThickness(+e.target.value)} aria-label="brush size" />
+        <label className="check" title="Lightly smooth your lines and drop sub-pixel jitter. Off = lines are sent exactly as drawn.">
+          <input type="checkbox" checked={smooth} onChange={(e) => setSmooth(e.target.checked)} /> Smooth
+        </label>
+        {smooth && stats.samples > 0 && <span className="muted small">{stats.dropped}/{stats.samples} points dropped</span>}
         <button onClick={undo} disabled={disabled || isDrawing || strokeCount === 0}>Undo</button>
         <button onClick={clear} disabled={disabled || isDrawing}>Clear</button>
       </div>
